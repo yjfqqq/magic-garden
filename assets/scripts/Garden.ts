@@ -10,6 +10,7 @@ export const FLOWERS = [
     { name: '星河鸢尾', colors: ['蓝色', '紫色'], duration: 360 * MINUTE, tier: '珍稀', meanings: ['星辰指引归途', '梦想终会盛开'] },
 ];
 
+// 序号与首次出现需求的生长阶段对应，存档也按此顺序记录三次增产机会。
 export const CARE = ['浇水', '除草', '除虫'];
 export const RECIPES = [
     { target: 3, materials: [1, 2], cost: 30 },
@@ -18,6 +19,7 @@ export const RECIPES = [
 ];
 export const RULES = {
     seedPrice: 20, salePrice: 5, dyePrice: 10, plotPrice: 50,
+    fertilizerPrice: 5, startFertilizer: 5,
     startPlots: 12, maxPlots: 24, perMaterial: 4, baseYield: 6,
     dailyGifts: 10, dailyPicks: 5, fast: 60,
 };
@@ -33,6 +35,7 @@ export interface Crop {
     start: number;
     end: number;
     care: boolean[];
+    fertilizedStage?: number;
     picked: boolean;
     dyed: boolean;
     classic: boolean;
@@ -52,6 +55,7 @@ export interface Player {
     repeats: number[];
     free: number[];
     dye: number;
+    fertilizer: number;
     display: number[];
     track: number;
     xp: number;
@@ -108,7 +112,7 @@ function newPlayer(id: number, name: string, day: string): Player {
         bag: Array.from({ length: colors }, () => ({ own: 0, gift: 0, picked: 0 })),
         lit: Array(colors).fill(0),
         seen: Array.from({ length: colors }, (_, f) => f < 6),
-        repeats: Array(species).fill(0), free: Array(species).fill(0), dye: 2,
+        repeats: Array(species).fill(0), free: Array(species).fill(0), dye: 2, fertilizer: RULES.startFertilizer,
         display: [-1, -1, -1], track: 3, xp: 0, classic: false, firstBellPlanted: false,
         friends: [], wish: null, logs: [], daily: newDay(day),
     };
@@ -151,6 +155,7 @@ function validCrop(c: Crop | null) {
         isIndex(c.f, FLOWERS.length * 2) && Math.floor(c.f / 2) === c.s
         && Number.isFinite(c.start) && Number.isFinite(c.end) && c.start <= c.end
         && Array.isArray(c.care) && c.care.length === CARE.length && c.care.every(isFlag)
+        && (c.fertilizedStage === undefined || isIndex(c.fertilizedStage, 4))
         && [c.picked, c.dyed, c.classic].every(isFlag)
         && (c.beginner === undefined || isFlag(c.beginner))
     );
@@ -161,7 +166,7 @@ function validPlayer(p: Player) {
     const colors = species * 2;
     return isAmount(p.id) && typeof p.name === 'string' && Array.isArray(p.friends) && p.friends.every(isAmount)
         && Array.isArray(p.logs) && p.logs.every(msg => typeof msg === 'string')
-        && [p.coins, p.dye, p.xp].every(isCount) && isFlag(p.classic) && isFlag(p.firstBellPlanted)
+        && [p.coins, p.dye, p.xp, p.fertilizer].every(isCount) && isFlag(p.classic) && isFlag(p.firstBellPlanted)
         && (p.track === -1 || !!recipe(p.track))
         && Array.isArray(p.plots) && p.plots.length >= RULES.startPlots && p.plots.length <= RULES.maxPlots
         && p.plots.every(validCrop)
@@ -182,7 +187,12 @@ function readSave(raw: string): Save | null {
         const data: Save = JSON.parse(raw);
         if (data.version !== 1 || !Number.isFinite(data.realStart) || !Number.isFinite(data.gameStart)
             || (data.speed !== 1 && data.speed !== RULES.fast)
-            || !Array.isArray(data.players) || !data.players.every(validPlayer)) return null;
+            || !Array.isArray(data.players)) return null;
+        for (const p of data.players) {
+            // 旧存档没有肥料字段。已用完的 0 袋不能在重进时补发。
+            if (p.fertilizer === undefined) p.fertilizer = RULES.startFertilizer;
+            if (!validPlayer(p)) return null;
+        }
         const ids = new Set(data.players.map(p => p.id));
         if (ids.size !== data.players.length || !ids.has(data.active)) return null;
         for (const p of data.players) {
@@ -227,6 +237,11 @@ export class Garden {
         for (const [i, f, age] of starters) {
             p.plots[i] = newCrop(f, time - age * MINUTE, false);
         }
+        // 让迎新花分别演示缺水、长草和生虫。已照料过的部分计入原有增产次数。
+        p.plots[5]!.care = [true, true, false];
+        p.plots[6]!.care[0] = true;
+        p.plots[7]!.care[1] = true;
+        p.plots[8]!.care[1] = true;
         return ok('欢迎来到魔法花园，微光铃已经盛开了');
     }
 
@@ -272,10 +287,11 @@ export class Garden {
         return ok('已切换到' + p.name);
     }
 
-    stage(c: Crop): number {
-        if (c.end <= c.start) return 4;
-        const ratio = (this.now() - c.start) / (c.end - c.start);
-        return Math.min(4, Math.max(0, Math.floor(ratio * 4)));
+    stage(c: Crop, now = this.now()): number {
+        if (c.end <= now || c.end <= c.start) return 4;
+        // 按品种原生时长倒推已完成的生长量，提前终点就会立刻推进阶段。
+        const duration = FLOWERS[c.s].duration;
+        return Math.max(0, Math.floor(4 * (duration - (c.end - now)) / duration));
     }
 
     remaining(c: Crop): number { return Math.max(0, c.end - this.now()); }
@@ -316,6 +332,15 @@ export class Garden {
         p.coins -= n * RULES.dyePrice;
         p.dye += n;
         return ok('获得染色剂 ×' + n);
+    }
+
+    buyFertilizer(n = 1): Result {
+        const p = this.me;
+        if (!isAmount(n)) return fail('请输入正整数');
+        if (p.coins < n * RULES.fertilizerPrice) return fail('金币不足');
+        p.coins -= n * RULES.fertilizerPrice;
+        p.fertilizer += n;
+        return ok('获得肥料 ×' + n);
     }
 
     expand(): Result {
@@ -368,14 +393,50 @@ export class Garden {
         return ok('微光铃盛开了');
     }
 
+    canFertilize(c: Crop, stage = this.stage(c)): boolean {
+        return stage < 4 && (c.fertilizedStage === undefined || c.fertilizedStage < stage);
+    }
+
+    fertilize(i: number, ownerId = this.me.id): Result {
+        const p = this.me;
+        if (ownerId !== p.id) return fail('只能给自己种的花施肥');
+        const c = p.plots[i];
+        const now = this.now();
+        if (!c || c.end <= now) return fail('只能给生长中的花施肥');
+        const stage = this.stage(c, now);
+        if (!this.canFertilize(c, stage)) return fail('这个阶段已经施过肥了');
+        if (!p.fertilizer) return fail('肥料用完了，可以去花种商店补充');
+        const saved = Math.min(FLOWERS[c.s].duration / 10, c.end - now);
+        c.fertilizedStage = stage;
+        c.end -= saved;
+        p.fertilizer--;
+        const seconds = Math.ceil(saved / 1000);
+        const duration = (seconds >= 60 ? Math.floor(seconds / 60) + ' 分钟' : '')
+            + (seconds % 60 ? seconds % 60 + ' 秒' : '');
+        return { ok: true, msg: '施肥成功，节省 ' + duration, n: saved };
+    }
+
+    private careError(c: Crop, k: number): string | null {
+        if (!isIndex(k, CARE.length)) return '请选择照料方式';
+        const stage = this.stage(c);
+        if (stage === 4) return '只能照料生长中的花';
+        if (c.care[k]) return '这株花已经完成' + CARE[k];
+        if (stage < k) return k === 1 ? '还没有长出杂草' : '还没有害虫';
+        return null;
+    }
+
+    needsCare(c: Crop, k: number): boolean {
+        return this.careError(c, k) === null;
+    }
+
     care(i: number, actionIndex: number, ownerId = this.me.id): Result {
         const p = this.me;
         const owner = this.player(ownerId);
         if (!owner || (owner !== p && p.friends.indexOf(ownerId) < 0)) return fail('请先添加好友');
         const c = owner.plots[i];
-        if (!isIndex(actionIndex, CARE.length)) return fail('请选择照料方式');
-        if (!c || this.stage(c) === 4) return fail('只能照料生长中的花');
-        if (c.care[actionIndex]) return fail('这株花已经完成' + CARE[actionIndex]);
+        if (!c) return fail('只能照料生长中的花');
+        const error = this.careError(c, actionIndex);
+        if (error) return fail(error);
         c.care[actionIndex] = true;
         const action = CARE[actionIndex];
         if (owner !== p) {

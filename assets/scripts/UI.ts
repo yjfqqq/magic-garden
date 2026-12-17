@@ -1,13 +1,18 @@
 import { Scenery } from './Scenery';
-import { Color, Graphics, Mask, Node, Sprite, Texture2D, UITransform, Vec3, tween } from 'cc';
-import { Art, INK, MOSS, HONEY } from './Art';
+import { Color, Graphics, Mask, Node, Sprite, Texture2D, UITransform, Vec3, tween, view } from 'cc';
+import { GardenZoom } from './GardenZoom';
+import type { Point } from './GardenZoom';
+import { INK, MOSS, HONEY, W, H } from './Art';
+import { CareArt, careIndex, dropX, dropY, fertilizer, toolNames, toolX, toolY } from './CareArt';
+import { FlowerMotion } from './FlowerMotion';
 import type { Act } from './Art';
-import { Garden, CARE, FLOWERS, RECIPES, RULES, flowerName } from './Garden';
+import { Garden, FLOWERS, RECIPES, RULES, flowerName } from './Garden';
 import type { Crop, Result } from './Garden';
 import { detail, journal, showcase } from './Collection';
 import { friends, settings, chooseFriend } from './Social';
 
 const phases = ['播种', '发芽', '花苗', '花蕾', '盛开'];
+type Growth = { stage: number; opened: number; touched: number };
 const hue = ['#fffbea','#66a9ff','#ff88ac','#be81f9','#fff9da','#ffc32b','#eae5f7','#66aeed','#ff6861','#ffcc36','#679aff','#b887ef'];
 // 第一块扩建地在靠近小路的一侧，与木牌的位置相同。
 const column = (i: number) => i < RULES.startPlots ? i % 4 : 3 - i % 4;
@@ -15,6 +20,13 @@ const cropPos = (i: number) => ({
     x: 559 + column(i) * 78 - Math.floor(i / 4) * 76,
     y: 631 + (column(i) + Math.floor(i / 4)) * 40,
 });
+// 反投影回菱形网格。划过时只按地块命中，避免旁边伸过来的花瓣抢走落点。
+function plotAt(x: number, y: number) {
+    const b = (y - 631) / 40;
+    const u = Math.round((x - 559 + 76 * b) / 154);
+    const v = Math.round((78 * b - x + 559) / 154);
+    return u >= 0 && u < 4 && v >= 0 && v < 6 ? v * 4 + column(v * 4 + u) : -1;
+}
 
 // 根部相对单格中心或两格公共边的中点定位。沿几条接缝聚成片，留出低矮的空隙。
 type Tuft = [atlas: 'weeds' | 'wildflowers', frame: number, dx: number, dy: number, size: number, flip?: boolean];
@@ -72,18 +84,28 @@ function clock(ms: number) {
     return [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60].map(pair).join(':');
 }
 
-export class UI extends Art {
+export class UI extends CareArt {
     private visiting = 0;
     private scenery: Scenery;
     private wing?: Node;
     private elapsed = 0;
     private stars: Node[] = [];
+    private plants: { motion: FlowerMotion; growth?: Growth }[] = [];
+    private featured?: FlowerMotion;
+    private growth = new WeakMap<Crop, Growth>();
+    private pollen: { node: Node; phase: number; x: number; y: number }[] = [];
     private stages = '';
+    private selected = -1;
+    private zoom = new GardenZoom(W, H);
+    private pan?: { start: Point; last: Point; active: boolean; fixed: boolean };
+    private stroke?: { tool: number; fromBar: boolean; start: Point; last: Point; moving: boolean; seen: Set<number> };
 
     constructor(root: Node, textures: Record<string, Texture2D>, backdrop: Sprite,
         readonly g: Garden, public night: boolean, private save: Act) {
         super(root, textures);
-        this.scenery = new Scenery(backdrop, this.frame('night'), this.frame('meadow'));
+        this.scenery = new Scenery(backdrop, this.frame('night'), this.frame('meadow'),
+            this.frame('clear-day'), this.frame('clear-night'), this.landscape, this.fixedArt);
+        this.zoom.resize(view.getVisibleSize().height);
         this.scenery.update(night);
         this.render();
     }
@@ -94,6 +116,8 @@ export class UI extends Art {
     }
 
     resize() {
+        this.cancelStroke();
+        this.zoom.resize(view.getVisibleSize().height);
         this.scenery.update(this.night);
         this.render();
     }
@@ -101,6 +125,7 @@ export class UI extends Art {
     private get owner() { return this.g.player(this.visiting) || this.g.me; }
 
     home() {
+        this.selected = -1;
         this.visiting = 0;
         this.closePanel();
         this.render();
@@ -108,6 +133,7 @@ export class UI extends Art {
 
     visit(id: number) {
         if (this.g.me.friends.indexOf(id) < 0) return;
+        this.selected = -1;
         this.visiting = id;
         this.closePanel();
         this.render();
@@ -122,7 +148,13 @@ export class UI extends Art {
     }
 
     panel(title: string, height: number, icon: number, back?: Act) {
+        if (this.selected >= 0) this.selectTool(-1);
         return this.openPanel(title, height, icon, () => this.closePanel(), back);
+    }
+
+    protected closePanel() {
+        this.featured = undefined;
+        super.closePanel();
     }
 
     run(result: Result, next?: Act) {
@@ -136,16 +168,33 @@ export class UI extends Art {
     }
 
     animate(dt: number) {
-        this.elapsed += dt;
+        if (this.zoom.tick(dt)) this.syncZoom();
+        this.elapsed += Math.min(dt, .1);
         const t = this.elapsed;
+        this.featured?.update(t);
+        for (const { motion, growth } of this.plants) {
+            const age = growth ? t - growth.opened : Infinity;
+            const touch = growth ? t - growth.touched : Infinity;
+            const impulse = touch < 1.2 ? Math.sin(touch * 15) * Math.exp(-touch * 3.2) : 0;
+            const open = age < 1 ? 1 - .79 * Math.exp(-age * 5.6) * Math.cos(age * 6.2) : 1;
+            motion.update(t, impulse, open);
+        }
+        for (const dust of this.pollen) {
+            const life = (t / 3.6 + dust.phase) % 1;
+            const a = Math.sin(life * Math.PI);
+            dust.node.setPosition(dust.x + 15 * life + 6 * Math.sin(t * 2.3 + dust.phase * 33), dust.y + 54 * life);
+            dust.node.setScale(a, a, 1);
+        }
         if (this.wing) {
             this.wing.setPosition(-144 + 63 * Math.sin(t * .8), 836 - this.scenery.screenY(1156) + 32 * Math.sin(1.5 * t), 0);
             this.wing.setScale(.77 + Math.cos(t * 13) * .23, 1);
             this.wing.angle = Math.sin(t * 2) * 15;
         }
         this.stars.forEach((n, i) => {
-            const v = .62 + Math.sin(t * 3.2 + i * 13.3) * .44;
+            const pulse = .5 + .5 * Math.sin(t * 2.85 + i * 2.4);
+            const v = .18 + pulse * pulse * .9;
             n.setScale(v, v);
+            n.angle = 23 * pulse - 11;
         });
     }
 
@@ -160,7 +209,10 @@ export class UI extends Art {
 
     private render() {
         this.beginField();
+        this.notices.setPosition(0, 1438 - this.scenery.screenY(1438));
         this.stars = [];
+        this.plants = [];
+        this.pollen = [];
         this.stages = this.stateKey();
         const me = this.g.me, p = this.owner;
         if (p.id !== 1001) {
@@ -186,10 +238,14 @@ export class UI extends Art {
         this.hit(833, 268, 185, 69, () => this.visiting ? friends(this) : journal(this));
         this.hit(875, 350, 102, 90, () => this.shop());
         this.hit(875, 444, 104, 96, () => settings(this));
-        this.hit(318, 467, 213, 240, () => this.shop());
-        this.hit(753, 477, 220, 258, () => this.recipe());
-        this.hit(695, 1255, 202, 135, () => this.water());
+        for (const [label, y] of [['昼夜',259], ['分享',373]] as const) {
+            const title = this.text(label, 93, y, 28, '#fffce2', 100);
+            title.enableOutline = true;
+            title.outlineColor = new Color(96, 53, 24);
+            title.outlineWidth = 4;
+        }
 
+        this.drawPlots(true);
         if (this.night) {
             for (const [x,y] of [[545,86],[674,190],[208,272],[94,463],[820,992],[635,1146],[445,1240],[198,1068],[393,554]]) {
                 this.star(x, y, 11);
@@ -203,13 +259,22 @@ export class UI extends Art {
             if (this.night) tuft.color = new Color(146, 195, 244);
         }
         // 同一对角线上的花圃深度相同，按画面从远到近绘制。
+        const targets = this.targets(this.selected);
+        if (!targets.size) {
+            this.selected = -1;
+            this.hideCursor();
+        }
         const ids = Array.from({length: RULES.maxPlots}, (_, i) => i).sort((a,b) => cropPos(a).y - cropPos(b).y);
         for (const i of ids) {
             if (i >= p.plots.length) continue;
             const { x, y } = cropPos(i);
             if (i >= RULES.startPlots) this.soil(x,y);
             const c = p.plots[i];
-            if (c) this.plantArt(c,x,y);
+            if (c) {
+                this.plotState(c, this.g, x, y, targets.has(i));
+                this.plantArt(c, x, y);
+                this.symptoms(c, this.g, x, y);
+            }
         }
         if (p.plots.length < RULES.maxPlots) {
             const {x,y} = cropPos(p.plots.length);
@@ -232,11 +297,9 @@ export class UI extends Art {
                     return true;
                 }
             }
-            const b = (y - 631) / 40;
-            const u = Math.round((x - 559 + 76 * b) / 154);
-            const v = Math.round((78 * b - x + 559) / 154);
-            if (u >= 0 && u < 4 && v >= 0 && v < 6) {
-                this.plot(v * 4 + column(v * 4 + u));
+            const i = plotAt(x, y);
+            if (i >= 0) {
+                this.plot(i);
                 return true;
             }
             return false;
@@ -250,11 +313,13 @@ export class UI extends Art {
             shadow.fillColor=new Color(52,55,7,84);
             shadow.ellipse(0,0,48,11); shadow.fill();
             const pot=this.item(14, x, 1124, 94);
-            const blossom=this.flower(f, 470, 836, 112);
-            blossom.parent=pot;
-            blossom.setPosition(0,71);
-            this.hit(x,1094,120,168, () => this.visiting ? friends(this) : showcase(this));
+            const blossom = this.element('PottedFlower', 470, 836, 192, 192);
+            blossom.parent = pot;
+            blossom.setPosition(0, 19);
+            blossom.setScale(112 / 192, 112 / 192, 1);
+            this.plants.push({ motion: new FlowerMotion(blossom, this.frame('flora', f), f, x, 1105) });
         });
+        this.drawPlots(false);
         if (this.visiting) {
             this.item(13, 109, 1377, 83);
             this.text('返回花园', 249, 1375, 34, INK, 192);
@@ -283,20 +348,53 @@ export class UI extends Art {
         this.hit(366,1592,202,160, () => journal(this));
         this.hit(573,1585,205,174, () => this.recipe());
         this.hit(807,1592,259,160, () => friends(this));
-        for (const child of this.field.children) {
-            const {x,y}=child.position;
-            child.setPosition(x,836-this.scenery.screenY(836-y));
+        this.careBar(this.selected, me.fertilizer, !!this.visiting, targets.size, () => this.selectTool(-1));
+        for (const layer of [this.plots, this.field]) {
+            for (const child of layer.children) {
+                const {x,y}=child.position;
+                child.setPosition(x,836-this.scenery.screenY(836-y));
+            }
         }
+        this.syncZoom();
         this.endField();
+    }
+
+    private syncZoom() {
+        const z = this.zoom;
+        this.world.setScale(z.scale, z.scale, 1);
+        this.world.setPosition(z.x, -z.y);
+    }
+
+    wheel(point: Point, dy: number) {
+        if (this.dialog.children.length || !dy || this.overToolbar(point.x, point.y)) return;
+        this.cancelStroke();
+        this.zoom.adjust(Math.max(-.25, Math.min(.25, dy / 2400)), point);
+    }
+
+    pinch(before: Point, after: Point, ratio: number) {
+        if (this.dialog.children.length) return;
+        this.zoom.gesture(before, after, ratio);
+        this.syncZoom();
+    }
+
+    private gardenPoint(x: number, screenY: number) {
+        const pos = this.zoom.toWorld(x, screenY);
+        return {x: pos.x, y: this.scenery.designY(pos.y)};
     }
 
     private fieldTap: (x:number,y:number)=>boolean = () => false;
     tap(x: number, y: number) {
-        if (!this.dialog.children.length) {
-            y=this.scenery.designY(y);
-            if (y > 545 && y < 1002 && this.fieldTap(x,y)) return;
+        if (this.dialog.children.length) return super.tap(x, y);
+        const fixedY = this.scenery.designY(y);
+        if (this.overControl(x, fixedY)) return super.tap(x, fixedY);
+        if (this.selected >= 0) this.selectTool(-1);
+        const p = this.gardenPoint(x, y);
+        if (p.y > 545 && p.y < 1002 && this.fieldTap(p.x,p.y)) return;
+        if (Math.abs(p.x-318) <= 107 && Math.abs(p.y-467) <= 120) return this.shop();
+        if (Math.abs(p.x-753) <= 110 && Math.abs(p.y-477) <= 129) return this.recipe();
+        if (Math.abs(p.y-1094) <= 84 && this.owner.display.some((f,i) => f >= 0 && Math.abs(p.x-449-i*127) <= 60)) {
+            this.visiting ? friends(this) : showcase(this);
         }
-        super.tap(x, y);
     }
 
     private star(x: number, y: number, size: number) {
@@ -330,8 +428,28 @@ export class UI extends Art {
         art.node.parent=tile;
     }
 
+    // 大图与花圃使用同一套关节。只让当前展示的花活动，图标与列表保持静止。
+    showFlower(f: number, x: number, y: number, size: number, reveal = false) {
+        const base = this.element('FeaturedFlower', x, y + size * 90 / 192, 192, 192);
+        const scale = size / 192;
+        base.setScale(scale, scale, 1);
+        if (reveal) {
+            base.setScale(scale * .42, scale * .42, 1);
+            tween(base).to(.4, {scale: new Vec3(scale, scale, 1)}, {easing: 'backOut'}).start();
+        }
+        this.featured = new FlowerMotion(base, this.frame('flora', f), f, x, y);
+        this.featured.update(this.elapsed);
+    }
+
     private plantArt(c: Crop, x: number, y: number) {
         const stage = this.g.stage(c);
+        let growth = this.growth.get(c);
+        if (!growth) {
+            growth = { stage, opened: -Infinity, touched: -Infinity };
+            this.growth.set(c, growth);
+        }
+        if (stage > growth.stage) growth.opened = this.elapsed;
+        growth.stage = stage;
         const g = this.paint('Roots',x,y+6,74,25);
         g.fillColor = new Color(74,28,9,105);
         g.ellipse(1,0,stage<2 ? 20:34,stage<2?6:11); g.fill();
@@ -341,16 +459,27 @@ export class UI extends Art {
             return;
         }
         const size = [0,60,69,71,95][stage];
-        const n = this.flower(stage < 4 ? 11 + stage : c.f, x, y+10 - size*.46, size);
+        const f = stage < 4 ? 11 + stage : c.f;
+        const base = this.element('GrowingFlower', x, y + 8, 192, 192);
+        base.setScale(size / 192, size / 192, 1);
+        const motion = new FlowerMotion(base, this.frame('flora', f), f, x, y);
+        this.plants.push({ motion, growth });
         if (stage === 3) {
             const dot = this.paint('BudColor',x+27,y-33,20,20);
             this.round(dot,20,20,10,'#fff5cd');
             this.round(dot,15,15,8,hue[c.f]);
         }
         if (stage === 4) {
-            this.star(x-37,y-49,15);
-            this.star(x+32,y-20,11);
-            tween(n).by(1.65,{angle: 2}).by(1.65,{angle: -2}).union().repeatForever().start();
+            this.star(x-37,y-49,13);
+            this.star(x+32,y-20,10);
+            for (let j = 0; j < 3; j++) {
+                const dust = this.paint('Pollen', 470, 836, 12, 12);
+                this.round(dust, 10, 10, 5, this.night ? '#7dceff55' : '#ffd75855');
+                this.round(dust, 5, 5, 3, this.night ? '#d6ffff' : '#fffcca');
+                dust.node.parent = base;
+                const phase = ((x * 3 + y * 7) % 109) / 109 + j / 3;
+                this.pollen.push({ node: dust.node, phase, x: (j - 1) * 73, y: 78 + j * 23 });
+            }
         }
     }
 
@@ -375,7 +504,7 @@ export class UI extends Art {
         const mine = !this.visiting, boost = mine && this.g.canBoost(i);
         const y = this.panel('第 ' + (i+1) + ' 块花圃', ripe ? 785 : 1000, ripe ? 10 : 5);
         if (!stage) this.item(4,263,y+350,224);
-        else this.flower(stage >= 3 ? c.f : 11 + stage,263,y+350,228);
+        else this.showFlower(stage >= 3 ? c.f : 11 + stage,263,y+350,228);
         const refresh = () => this.plot(i);
         this.text(stage >= 3 ? flowerName(c.f) : FLOWERS[c.s].name,598,y+256,40,INK,406);
         this.text(phases[stage] + '期  ·  ' + (ripe ? '可收获 ' : '预计收获 ') + this.g.yieldOf(c) + ' 朵',
@@ -397,12 +526,22 @@ export class UI extends Art {
             }, mine || check!.ok ? 'green' : 'off',92);
             return;
         }
-        this.text('每项照料可多收 1 朵，主人和好友共享次数',470,y+486,29,HONEY);
-        CARE.forEach((action, k) => {
-            const x = 238 + k * 232;
-            this.item(5+k,x,y+576,109);
-            this.button(c.care[k] ? '已' + action : action + ' +1',x,y+682,197,() =>
-                this.run(this.g.care(i,k,p.id),refresh),c.care[k] ? 'off' : 'green',76);
+        const minutes = FLOWERS[c.s].duration / 600000;
+        this.text(mine ? '施肥可省 ' + minutes + ' 分钟，每阶段一次，剩余 ' + p.fertilizer + ' 袋'
+            : '帮好友浇水、除草或除虫，每项多收 1 朵',470,y+486,29,HONEY);
+        toolNames.forEach((action, tool) => {
+            const x = 209 + tool * 174;
+            this.careIcon(tool, x, y+577, 103);
+            if (tool === fertilizer) {
+                const can = mine && this.g.canFertilize(c);
+                const title = !mine ? '仅主人' : !can ? '已施肥' : p.fertilizer ? '施肥' : '买肥料';
+                this.button(title, x, y+681, 160, () => p.fertilizer ?
+                    this.run(this.g.fertilize(i, p.id), refresh) : this.shop(), can ? 'gold' : 'off', 74);
+                return;
+            }
+            const k = careIndex[tool], can = this.g.needsCare(c, k);
+            const title = can ? action + ' +1' : c.care[k] ? '已' + action : k === 1 ? '无草' : '无虫';
+            this.button(title, x, y+681, 160, () => this.run(this.g.care(i,k,p.id), refresh), can ? 'green' : 'off', 74);
         });
         if (boost) {
             this.button('新手成长法术  ·  立即盛开',470,y+828,524,() => this.run(this.g.boost(i),refresh),'gold');
@@ -426,9 +565,7 @@ export class UI extends Art {
         this.save();
         const full = this.g.count() === 12;
         const y = this.panel(full ? '花海守护者' : '点亮花谱', 1018, full ? 15 : 2);
-        const n = this.flower(f,470,y+356,277);
-        n.setScale(.42,.42);
-        tween(n).to(.4, {scale:new Vec3(1,1,1)}, {easing:'backOut'}).start();
+        this.showFlower(f,470,y+356,277,true);
         this.text(flowerName(f) + '  ×' + r.n,470,y+535,44,MOSS);
         this.text('「' + FLOWERS[s].meanings[f%2] + '」',470,y+598,32,HONEY);
         if (full) {
@@ -442,14 +579,161 @@ export class UI extends Art {
         this.button(full ? '欣赏花谱' : '查看配方',638,y+852,291,() => full ? journal(this) : this.recipe(next));
     }
 
-    private water() {
-        const p = this.owner;
-        let n = 0;
-        p.plots.forEach((c,i) => {
-            if (c && !c.care[0] && this.g.stage(c) < 4 && this.g.care(i,0,p.id).ok) n++;
+    private targets(tool: number) {
+        const result = new Set<number>();
+        if (tool < 0 || (tool === fertilizer && (this.visiting || !this.g.me.fertilizer))) return result;
+        this.owner.plots.forEach((c, i) => {
+            if (c && (tool === fertilizer ? this.g.canFertilize(c) : this.g.needsCare(c, careIndex[tool]))) {
+                result.add(i);
+            }
         });
-        if (n) this.run({ok:true,msg:'浇好了 ' + n + ' 块花圃，每株多收 1 朵'});
-        else this.toast('暂时没有需要浇水的花');
+        return result;
+    }
+
+    private selectTool(tool: number) {
+        this.hideCursor();
+        if (tool === fertilizer && !this.visiting && !this.g.me.fertilizer) return this.shop();
+        if (tool >= 0 && !this.targets(tool).size) {
+            this.toast(tool === fertilizer && this.visiting ? '施肥由花园主人操作' :
+                ['花圃暂时都不缺水', '这个阶段没有可施肥的花', '花圃里暂时没有杂草', '花圃里暂时没有害虫'][tool]);
+            tool = -1;
+        }
+        this.selected = tool;
+        this.render();
+    }
+
+    private toolPlotAt(tool: number, x: number, y: number) {
+        // 贴近边角的水滴有时会超出菱形，点到水滴本身也能浇到正确的地块。
+        if (tool === 0) {
+            const i = plotAt(x - dropX, y - dropY);
+            const c = this.owner.plots[i];
+            if (c && this.g.needsCare(c, 0)) {
+                const pos = cropPos(i);
+                if (Math.abs(x - pos.x - dropX) <= 16 && Math.abs(y - pos.y - dropY + 2) <= 21) return i;
+            }
+        }
+        return plotAt(x, y);
+    }
+
+    private toolSlot(x: number, y: number) {
+        return Math.abs(y - toolY) < 76 ? toolX.findIndex(tx => Math.abs(x - tx) < 80) : -1;
+    }
+
+    private overToolbar(x: number, screenY: number) {
+        const y = this.scenery.designY(screenY);
+        return this.toolSlot(x, y) >= 0 || this.overControl(x, y);
+    }
+
+    beginStroke(x: number, screenY: number) {
+        this.cancelStroke();
+        const start = {x, y: screenY};
+        const fixedY = this.scenery.designY(screenY);
+        if (this.dialog.children.length || this.overControl(x, fixedY)) {
+            this.pan = {start, last: start, active: false, fixed: true};
+            return;
+        }
+        this.zoom.stop();
+        const slot = this.toolSlot(x, fixedY);
+        const fromBar = slot >= 0;
+        const p = this.gardenPoint(x, screenY);
+        if (!fromBar && (this.selected < 0 || this.toolPlotAt(this.selected, p.x, p.y) < 0)) {
+            this.pan = {start, last: start, active: false, fixed: false};
+            return;
+        }
+        this.stroke = { tool: fromBar ? slot : this.selected, fromBar, start, last: start, moving: false, seen: new Set() };
+    }
+
+    hover(x: number, screenY: number) {
+        const p = this.gardenPoint(x, screenY);
+        if (this.selected >= 0 && !this.dialog.children.length && !this.overToolbar(x, screenY)
+            && this.toolPlotAt(this.selected, p.x, p.y) >= 0) {
+            this.showCursor(this.selected, x, screenY);
+        } else this.hideCursor();
+    }
+
+    moveStroke(screenX: number, screenY: number) {
+        if (this.pan) {
+            const pan = this.pan;
+            if (!pan.active && Math.hypot(screenX-pan.start.x,screenY-pan.start.y) < 16) return;
+            pan.active = true;
+            if (pan.fixed) return;
+            const point = {x: screenX, y: screenY};
+            this.zoom.gesture(pan.last, point);
+            this.syncZoom();
+            pan.last = point;
+            return;
+        }
+        const s = this.stroke;
+        if (!s) return;
+        if (!s.moving) {
+            if (Math.hypot(screenX - s.start.x, screenY - s.start.y) < 14) return;
+            s.moving = true;
+            if (s.fromBar) this.selectTool(s.tool);
+        }
+        if (this.selected !== s.tool) return;
+        this.showCursor(s.tool, screenX, screenY);
+        // 工具栏起拖时只处理落点。肥料有库存，始终在松手时只使用一袋。
+        if (s.fromBar || s.tool === fertilizer) return;
+        const dx = screenX - s.last.x, dy = screenY - s.last.y;
+        const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 18));
+        let changed = false;
+        for (let j = 0; j <= steps; j++) {
+            const px = s.last.x + dx * j / steps, py = s.last.y + dy * j / steps;
+            if (this.overToolbar(px, py)) continue;
+            const p = this.gardenPoint(px, py);
+            const i = this.toolPlotAt(s.tool, p.x, p.y);
+            if (i < 0 || s.seen.has(i)) continue;
+            s.seen.add(i);
+            if (this.applyTool(s.tool, i, true)) changed = true;
+        }
+        if (changed) this.finishCare();
+        s.last = {x: screenX, y: screenY};
+    }
+
+    endStroke(x: number, screenY: number) {
+        const s = this.stroke;
+        this.moveStroke(x, screenY);
+        const pan = this.pan;
+        this.cancelStroke();
+        if (pan?.active) return;
+        if (pan) return this.tap(pan.start.x, pan.start.y);
+        if (!s) return;
+        if (s.fromBar && !s.moving) return this.selectTool(this.selected === s.tool ? -1 : s.tool);
+        if (s.tool !== this.selected || (s.moving && !s.fromBar && s.tool !== fertilizer)) return;
+        if (this.overToolbar(x, screenY)) return;
+        const p = this.gardenPoint(x, screenY);
+        const i = this.toolPlotAt(s.tool, p.x, p.y);
+        if (i >= 0 && this.applyTool(s.tool, i, false)) this.finishCare();
+    }
+
+    cancelStroke() {
+        this.hideCursor();
+        this.stroke = undefined;
+        this.pan = undefined;
+    }
+
+    private finishCare() {
+        this.save();
+        this.render();
+    }
+
+    private applyTool(tool: number, i: number, quiet: boolean): boolean {
+        const p = this.owner;
+        if (!p.plots[i]) {
+            if (!quiet) this.toast(i >= p.plots.length ? '这里还没开垦' : '这里还没有种花');
+            return false;
+        }
+        const result = tool === fertilizer ? this.g.fertilize(i, p.id) : this.g.care(i, careIndex[tool], p.id);
+        if (!result.ok) {
+            if (!quiet) this.toast(result.msg);
+            return false;
+        }
+        const {x, y} = cropPos(i);
+        const growth = this.growth.get(p.plots[i]!);
+        if (growth) growth.touched = this.elapsed;
+        const feedback = tool === fertilizer ? (this.g.stage(p.plots[i]!) === 4 ? '盛开了' : '−' + Math.round(result.n! / 60000) + '分钟') : '产量 +1';
+        this.playCare(tool, x, this.scenery.screenY(y), feedback);
+        return true;
     }
 
     private pickSeed(i: number) {
@@ -492,23 +776,24 @@ export class UI extends Art {
 
     shop() {
         const p = this.g.me;
-        const y = this.panel('花种商店',1158,4);
+        const y = this.panel('花种商店',1302,4);
         this.text('金币 ' + p.coins + '    ·    基础花生长 30 分钟',470,y+241,32,MOSS);
-        for (let s=0;s<4;s++) {
-            const cy=y+378+s*164, dye=s===3;
-            this.box(470,cy,694,151);
-            if (dye) this.item(9,205,cy,121);
+        for (let s=0;s<5;s++) {
+            const cy=y+368+s*157, dye=s===3, feed=s===4;
+            this.box(470,cy,694,146);
+            if (feed) this.careIcon(fertilizer,205,cy,116);
+            else if (dye) this.item(9,205,cy,121);
             else this.flower(2*s+1,205,cy,122);
-            this.text(dye ? '染色剂' : FLOWERS[s].name,404,cy-24,36,INK,232);
-            this.text('已拥有 ' + (dye ? p.dye + ' 瓶' : p.seeds[s] + ' 粒'),404,cy+30,28,HONEY,234);
-            this.button((dye ? RULES.dyePrice : RULES.seedPrice) + ' 金币',667,cy,214,
-                () => this.run(dye ? this.g.buyDye() : this.g.buy(s),() => this.shop()),'gold');
+            this.text(feed ? '花肥' : dye ? '染色剂' : FLOWERS[s].name,404,cy-24,36,INK,232);
+            this.text(feed ? '省时 10% · 已有 ' + p.fertilizer + ' 袋' : '已拥有 ' + (dye ? p.dye + ' 瓶' : p.seeds[s] + ' 粒'),404,cy+30,28,HONEY,255);
+            this.button((feed ? RULES.fertilizerPrice : dye ? RULES.dyePrice : RULES.seedPrice) + ' 金币',667,cy,214,
+                () => this.run(feed ? this.g.buyFertilizer() : dye ? this.g.buyDye() : this.g.buy(s),() => this.shop()),'gold');
         }
         if (this.g.canHelp()) {
-            this.button('领取应急花种',470,y+1012,412,() => this.run(this.g.help(),() => this.shop()));
+            this.button('领取应急花种',470,y+1155,412,() => this.run(this.g.help(),() => this.shop()));
         } else {
-            this.button('背包与出售',301,y+1012,293,() => this.bag(),'cream');
-            this.button('去种花',635,y+1012,285,() => {
+            this.button('背包与出售',301,y+1155,293,() => this.bag(),'cream');
+            this.button('去种花',635,y+1155,285,() => {
                 const i=this.g.me.plots.indexOf(null);
                 if (i < 0) return this.toast('没有空花圃，花种已保存在背包里');
                 this.pickSeed(i);
@@ -574,9 +859,11 @@ export class UI extends Art {
                 this.text(n?'去播种':s<3?'去购买':'去合成',x,cy+78,27,MOSS,204);
                 this.hit(x,cy,214,229,()=>this.seed(s));
             });
-            this.item(9,206,y+919,113);
-            this.text('染色剂 ×' + p.dye,392,y+916,34,HONEY,238);
-            this.button('去商店',663,y+919,234,()=>this.shop(),'gold');
+            this.item(9,159,y+919,86);
+            this.text('染色剂 ×' + p.dye,278,y+916,28,HONEY,158);
+            this.careIcon(fertilizer,410,y+919,86);
+            this.text('花肥 ×' + p.fertilizer,527,y+916,28,HONEY,149);
+            this.button('去商店',715,y+919,195,()=>this.shop(),'gold');
             return;
         }
         this.text('点击鲜花出售或赠送    ·    金币 ' + p.coins,470,y+356,30,MOSS);
@@ -632,7 +919,7 @@ export class UI extends Art {
         this.text(p.name + '   ·   园丁编号 ' + p.id,470,y+249,38,MOSS);
         this.text('园艺经验 '+p.xp+'    ·    已点亮 '+this.g.count(p)+' / 12 种花色',470,y+317,31,HONEY);
         this.box(470,y+526,686,318);
-        const tips = ['点击盛开的花收获，点击空地播种。','浇水、除草、除虫，每项让产量增加一朵。','花蕾期能染色，收获新花色会点亮花谱。','去魔法屋追踪配方，合成新的花种。'];
+        const tips = ['点击盛开的花收获，点击空地播种。','选水壶、锄头或喷壶，划过亮起的花圃。','每项照料多收一朵，花肥能缩短生长时间。','花蕾期能染色，收获新花色会点亮花谱。'];
         tips.forEach((t,i) => this.text(t,470,y+426+i*67,30,INK,650));
         this.button('管理观赏位',302,y+777,300,()=>showcase(this),'cream');
         this.button('打开背包',639,y+777,287,()=>this.bag());

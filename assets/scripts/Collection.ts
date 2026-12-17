@@ -50,7 +50,8 @@ export function detail(ui: UI, f: number): void {
     const use = seen && RECIPES.find(r => r.materials.indexOf(f) !== -1);
     const minutes = flower.duration / 60000;
     const y = ui.panel(seen ? flowerName(f) : flower.name, use ? 1190 : 1030, 2, () => journal(ui));
-    ui.flower(f, 265, y + 332, 238, !seen);
+    if (seen) ui.showFlower(f, 265, y + 332, 238);
+    else ui.flower(f, 265, y + 332, 238, true);
     ui.text(flower.tier + '  ·  ' + (minutes < 60 ? minutes + ' 分钟' : minutes / 60 + ' 小时') + '盛开',
         602, y + 243, 30, FADED, 390);
     ui.text(lit ? '已点亮' : seen ? '已发现' : '未发现', 602, y + 304, 39, GREEN, 390);

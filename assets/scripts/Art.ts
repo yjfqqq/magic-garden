@@ -33,7 +33,13 @@ function clear(parent: Node) {
 
 /** 坐标按美术稿左上角计算，只有这里负责转 Cocos 坐标。 */
 export class Art {
+    protected readonly world: Node;
+    protected readonly landscape: Node;
+    protected readonly plots: Node;
+    protected readonly fixedArt: Node;
     readonly field: Node;
+    private readonly effects: Node;
+    private readonly worldEffects: Node;
     readonly dialog: Node;
     readonly notices: Node;
     private target: Node;
@@ -48,7 +54,14 @@ export class Art {
 
     constructor(readonly root: Node, textures: Record<string, Texture2D>) {
         this.atlases = textures;
-        this.field = layer(root, 'Garden');
+        this.world = layer(root, 'Garden');
+        this.landscape = layer(this.world, 'Landscape');
+        this.plots = layer(this.world, 'Plots');
+        // 连续照料时花圃会重绘，上一块地的动画应当继续播放。
+        this.worldEffects = layer(this.world, 'PlotEffects');
+        this.fixedArt = layer(root, 'FixedArt');
+        this.field = layer(root, 'Controls');
+        this.effects = layer(root, 'Effects');
         this.dialog = layer(root, 'Dialog');
         this.notices = layer(root, 'Notice');
         this.target = this.field;
@@ -62,9 +75,17 @@ export class Art {
     protected beginField() {
         this.target = this.field;
         this.fieldHits = [];
+        clear(this.plots);
         clear(this.field);
     }
+    protected drawPlots(active: boolean) { this.target = active ? this.plots : this.field; }
     protected endField() { this.target = this.dismiss ? this.dialog : this.field; }
+
+    protected drawEffect(draw: Act, onPlot = false) {
+        const previous = this.target;
+        this.target = onPlot ? this.worldEffects : this.effects;
+        try { draw(); } finally { this.target = previous; }
+    }
 
     protected closePanel() {
         this.onTick = null;
@@ -78,6 +99,10 @@ export class Art {
     hit(x: number, y: number, w: number, h: number, go: Act) {
         const hits = this.target === this.field ? this.fieldHits : this.dialogHits;
         hits.push({ x, y, w, h, go });
+    }
+
+    protected overControl(x: number, y: number) {
+        return this.fieldHits.some(t => Math.abs(x - t.x) <= t.w / 2 && Math.abs(y - t.y) <= t.h / 2);
     }
 
     tap(x: number, y: number) {

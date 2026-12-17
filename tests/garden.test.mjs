@@ -38,8 +38,10 @@ function grow(ctx, f, tend = false) {
     const s = Math.floor(f / 2);
     ctx.color(f);
     ok(g.plant(0, s));
+    const half = FLOWERS[s].duration / MINUTE / 2;
+    ctx.advance(half);
     if (tend) for (let i = 0; i < 3; i++) ok(g.care(0, i));
-    ctx.advance(FLOWERS[s].duration / MINUTE);
+    ctx.advance(half);
     const result = ok(g.harvest(0));
     assert.equal(result.f, f);
     assert.equal(result.n, tend ? 9 : 6);
@@ -131,6 +133,9 @@ test('迎新花园只初始化一次，成熟、花蕾和空地共存，保留�
     assert.equal(plots.filter(Boolean).length, 8);
     assert.equal(plots.filter(c => c && g.stage(c) === 4).length, 3);
     assert.equal(plots.filter(c => c && g.stage(c) === 3).length, 2);
+    for (const [k, expected] of [[0, [4, 7, 8]], [1, [4, 6]], [2, [5, 7]]]) {
+        assert.deepEqual(plots.flatMap((c,i) => c && g.needsCare(c,k) ? [i] : []), expected);
+    }
     assert.deepEqual(g.me.seeds, [2, 2, 2, 0, 0, 0]);
     assert.equal(g.count(), 0);
     assert.equal(ok(g.harvest(0)).f, 1);
@@ -178,6 +183,7 @@ test('主人和好友共享三次照料，花园动态有记录，收成归主�
     const { g } = ctx;
     ok(g.plant(0, 0));
     ok(g.care(0, 0));
+    ctx.advance(8);
     const logs = [...g.me.logs];
     ok(g.switchPlayer(OTHER));
     blocked(g, () => g.care(0, 1, OWNER));
@@ -188,11 +194,132 @@ test('主人和好友共享三次照料，花园动态有记录，收成归主�
     ok(g.switchPlayer(OWNER));
     blocked(g, () => g.care(0, 1));
     assert.equal(g.yieldOf(g.me.plots[0]), 8);
+    ctx.advance(7);
     ok(g.care(0, 2));
     blocked(g, () => g.care(0, 2));
-    ctx.advance(30);
+    ctx.advance(15);
     assert.equal(ok(g.harvest(0)).n, 9);
     assert.equal(g.total(0, g.player(OTHER)), 0);
+});
+
+test('播种后先缺水，发芽长草、花苗生虫，未处理的需求跨阶段保留到盛开', () => {
+    const ctx = setup();
+    let g = ctx.g;
+    ok(g.plant(0, 0));
+    const needs = () => [0, 1, 2].map(k => g.needsCare(g.me.plots[0], k));
+    assert.deepEqual(needs(), [true, false, false]);
+    blocked(g, () => g.care(0, 1));
+    blocked(g, () => g.care(0, 2));
+    blocked(g, () => g.care(0, 3));
+    ctx.advance(7.5);
+    assert.deepEqual(needs(), [true, true, false]);
+    blocked(g, () => g.care(0, 2));
+    ctx.advance(7.5);
+    g = ctx.load(g.save());
+    assert.deepEqual(needs(), [true, true, true]);
+    ok(g.care(0, 1));
+    ctx.advance(7.5);
+    assert.deepEqual(needs(), [true, false, true]);
+    ctx.advance(7.5);
+    assert.deepEqual(needs(), [false, false, false]);
+    blocked(g, () => g.care(0, 2));
+    assert.equal(ok(g.harvest(0)).n, 7);
+});
+
+test('施肥按原时长推进生长，每阶段一次，读档保留进度和限制，成熟前按剩余时间结算', () => {
+    const ctx = setup();
+    let g = ctx.g;
+    ok(g.plant(0, 1));
+    const start = g.me.plots[0].start;
+    assert.equal(g.me.fertilizer, 5);
+    assert.equal(ok(g.fertilize(0)).n, 3 * MINUTE);
+    g = ctx.load(g.save());
+    const c = g.me.plots[0];
+    assert.equal(c.start, start);
+    assert.equal(g.remaining(c), 27 * MINUTE);
+    assert.equal(g.canFertilize(c), false);
+    blocked(g, () => g.fertilize(0));
+    ctx.advance(4.5);
+    assert.equal(g.stage(c), 1);
+    assert.equal(g.canFertilize(c), true);
+    ctx.advance(5);
+    ok(g.fertilize(0));
+    assert.equal(g.stage(c), 2);
+    assert.equal(g.needsCare(c, 2), true);
+    ok(g.fertilize(0));
+    blocked(g, () => g.fertilize(0));
+    ctx.advance(10);
+    assert.equal(g.stage(c), 3);
+    ok(g.dye(0));
+    assert.equal(ok(g.fertilize(0)).n, 1.5 * MINUTE);
+    assert.equal(g.remaining(c), 0);
+    assert.equal(c.end, g.now());
+    assert.equal(g.stage(c), 4);
+    assert.equal(g.canFertilize(c), false);
+    blocked(g, () => g.fertilize(0));
+    assert.equal(g.me.fertilizer, 1);
+    assert.equal(ok(g.harvest(0)).n, 6);
+    ok(g.plant(0, 0));
+    ok(g.fertilize(0));
+    ok(g.boost(0));
+    assert.equal(g.stage(g.me.plots[0]), 4);
+});
+
+test('施肥仅限主人，空地和无库存不能用，购买按袋扣款，失败不扣除', () => {
+    const ctx = setup();
+    const { g } = ctx;
+    ok(g.plant(0, 1));
+    blocked(g, () => g.fertilize(0, FRIEND));
+    blocked(g, () => g.fertilize(1));
+    blocked(g, () => g.fertilize(12));
+    g.me.fertilizer = 0;
+    assert.equal(g.canFertilize(g.me.plots[0]), true);
+    assert.equal(ctx.load(g.save()).me.fertilizer, 0);
+    blocked(g, () => g.fertilize(0));
+    for (const n of [0, -1, 0.5, NaN, 41]) blocked(g, () => g.buyFertilizer(n));
+    ok(g.buyFertilizer(2));
+    assert.equal(g.me.coins, 190);
+    assert.equal(g.me.fertilizer, 2);
+    ok(g.fertilize(0));
+    assert.equal(g.me.fertilizer, 1);
+});
+
+test('进阶和珍稀花按品种时长施肥，60 倍试玩与离线读档不重复加速', () => {
+    const ctx = setup();
+    let g = ctx.g;
+    ok(g.setSpeed(60));
+    for (const s of [3, 5]) {
+        g.me.seeds[s] = 1;
+        ok(g.plant(s, s));
+        assert.equal(ok(g.fertilize(s)).n, FLOWERS[s].duration / 10);
+    }
+    const saved = g.save();
+    ctx.advance(1.8);
+    g = ctx.load(saved);
+    assert.equal(g.stage(g.me.plots[3]), 4);
+    assert.equal(g.remaining(g.me.plots[5]), 216 * MINUTE);
+    assert.equal(g.stage(g.me.plots[5]), 1);
+    assert.equal(g.me.fertilizer, 3);
+});
+
+test('旧存档补发起始肥料，保留已完成的照料，拒绝无效库存和阶段', () => {
+    const ctx = setup();
+    ok(ctx.g.plant(0, 0));
+    const old = JSON.parse(ctx.g.save());
+    for (const p of old.players) delete p.fertilizer;
+    old.players[0].plots[0].care = [true, true, true];
+    const restored = ctx.load(JSON.stringify(old));
+    assert.equal(restored.invalidSave, false);
+    assert.ok(restored.players.every(p => p.fertilizer === 5));
+    assert.equal(restored.yieldOf(restored.me.plots[0]), 9);
+    blocked(restored, () => restored.care(0, 1));
+    ok(restored.fertilize(0));
+    assert.equal(ctx.load(restored.save()).me.fertilizer, 4);
+    old.players[0].fertilizer = -1;
+    assert.equal(ctx.load(JSON.stringify(old)).invalidSave, true);
+    old.players[0].fertilizer = 5;
+    old.players[0].plots[0].fertilizedStage = 4;
+    assert.equal(ctx.load(JSON.stringify(old)).invalidSave, true);
 });
 
 test('同品种连续重复三次获免费染色，不影响其他品种，按最终颜色结算', () => {
